@@ -37,6 +37,7 @@ export interface RunEvent {
   result?: string;
   reason?: string;
   turns?: number;
+  trace_id?: string;
 }
 
 export interface PromptsResponse {

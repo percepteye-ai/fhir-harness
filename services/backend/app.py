@@ -6,6 +6,7 @@ Every POST /api/playground/run can override system_prompt and instruction.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from pydantic import BaseModel
 
 from percepteye_fhir_harness import load_config, run_rollout
 from percepteye_fhir_harness.prompts import default_system_prompt
+from percepteye_fhir_harness.telemetry import setup_telemetry, shutdown_telemetry, telemetry_enabled
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("pe_harness")
@@ -34,11 +36,22 @@ _run_lock = asyncio.Lock()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("PerceptEye FHIR Harness backend starting. config=%s", DEFAULT_CONFIG)
+    telemetry = setup_telemetry()
+    logger.info(
+        "PerceptEye FHIR Harness backend starting. config=%s telemetry=%s",
+        DEFAULT_CONFIG,
+        "on" if telemetry else "off",
+    )
     yield
+    shutdown_telemetry()
 
 
-app = FastAPI(title="PerceptEye FHIR Harness", lifespan=lifespan)
+# Recent FastAPI versions export OTLP from OTEL_* on their own. setup_telemetry() owns export
+# (the same pipeline as the CLI and sandbox), so FastAPI only contributes its HTTP spans.
+_fastapi_options = (
+    {"telemetry": {"auto_configure": False}} if "telemetry" in inspect.signature(FastAPI).parameters else {}
+)
+app = FastAPI(title="PerceptEye FHIR Harness", lifespan=lifespan, **_fastapi_options)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.environ.get("PE_CORS_ORIGINS", "http://localhost:3000").split(","),
@@ -110,6 +123,7 @@ def _health_payload() -> Dict[str, Any]:
         "fhir_configured": bool(cfg.fhir.base_url),
         "tools_file": str(tools_path) if tools_path.exists() else None,
         "agent_mode": cfg.rollout.agent_mode,
+        "telemetry_enabled": telemetry_enabled(),
     }
 
 

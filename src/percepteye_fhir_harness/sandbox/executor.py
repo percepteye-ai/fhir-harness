@@ -10,9 +10,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from ..telemetry.propagation import current_trace_env
+from ..telemetry.sdk import tracer
+
 logger = logging.getLogger(__name__)
 
 _WRITE_FILE_SENTINEL = "__WRITE_FILE_CALLED__"
+_TELEMETRY_READY = "__TELEMETRY_READY__"
 _ANSI_RE = _re.compile(r"\x1b\[[0-9;]*[mK]")
 
 
@@ -57,6 +61,12 @@ try:
     import numpy as np
 except Exception:
     pass
+try:
+    from percepteye_fhir_harness.telemetry import setup_telemetry as _pe_setup_telemetry
+    if _pe_setup_telemetry(metrics_enabled=False):
+        print({_TELEMETRY_READY!r})
+except Exception:
+    pass
 from percepteye_fhir_harness.fhir.runtime import bind_tools
 bind_tools(globals())
 
@@ -76,22 +86,25 @@ class TaskSandbox:
         self.cfg = config
         self._km = None
         self._kc = None
+        self._telemetry = False
         self._start()
 
     def _start(self) -> None:
         from jupyter_client import KernelManager
 
-        km = KernelManager(kernel_name="python3")
-        km.start_kernel()
-        kc = km.blocking_client()
-        kc.start_channels()
-        kc.wait_for_ready(timeout=30)
-        self._km = km
-        self._kc = kc
-        self._inject_setup()
+        with tracer.start_as_current_span("sandbox.start"):
+            km = KernelManager(kernel_name="python3")
+            km.start_kernel()
+            kc = km.blocking_client()
+            kc.start_channels()
+            kc.wait_for_ready(timeout=30)
+            self._km = km
+            self._kc = kc
+            self._inject_setup()
 
     def _inject_setup(self) -> None:
         res = self._run_cell(_build_setup_cell(self.cfg), timeout_s=30)
+        self._telemetry = _TELEMETRY_READY in res.stdout
         if "__KERNEL_READY__" not in res.stdout:
             logger.warning(
                 "Kernel setup may have failed — stdout=%r stderr=%r",
@@ -115,6 +128,8 @@ class TaskSandbox:
                     exception_type="KernelDead",
                     exception_message=str(exc),
                 )
+        if self._telemetry:
+            self._send_trace_context()
         res = self._run_cell(code, timeout_s=timeout_s)
         if res.status == "fatal" and not self.alive:
             try:
@@ -123,23 +138,32 @@ class TaskSandbox:
                 pass
         return res
 
+    def _send_trace_context(self) -> None:
+        """Parent FHIR spans recorded in the kernel to the caller's active span.
+
+        Sent as a silent request ahead of the code; the kernel runs requests in order.
+        """
+        update = f"__import__('os').environ.update({current_trace_env()!r})"
+        self._kc.execute(update, silent=True, store_history=False)
+
     def _restart(self) -> None:
-        try:
-            if self._kc is not None:
-                self._kc.stop_channels()
-        except Exception:
-            pass
-        try:
-            if self._km is not None:
-                self._km.restart_kernel(now=True)
-                time.sleep(0.5)
-        except Exception:
-            pass
-        kc = self._km.blocking_client()
-        kc.start_channels()
-        kc.wait_for_ready(timeout=30)
-        self._kc = kc
-        self._inject_setup()
+        with tracer.start_as_current_span("sandbox.restart"):
+            try:
+                if self._kc is not None:
+                    self._kc.stop_channels()
+            except Exception:
+                pass
+            try:
+                if self._km is not None:
+                    self._km.restart_kernel(now=True)
+                    time.sleep(0.5)
+            except Exception:
+                pass
+            kc = self._km.blocking_client()
+            kc.start_channels()
+            kc.wait_for_ready(timeout=30)
+            self._kc = kc
+            self._inject_setup()
 
     def _run_cell(self, code: str, timeout_s: int = 60) -> ExecResult:
         kc = self._kc
@@ -231,6 +255,15 @@ class TaskSandbox:
         )
 
     def close(self) -> None:
+        if self._telemetry and self.alive:
+            # shutdown_kernel(now=True) kills the process, so export its buffered spans first.
+            try:
+                self._run_cell(
+                    "from percepteye_fhir_harness.telemetry import flush_telemetry\nflush_telemetry()",
+                    timeout_s=15,
+                )
+            except Exception:
+                pass
         try:
             if self._kc is not None:
                 self._kc.stop_channels()

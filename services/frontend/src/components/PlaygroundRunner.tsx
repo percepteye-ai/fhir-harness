@@ -1,11 +1,23 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { apiUrl, getJSON } from "@/lib/api";
+import { apiUrl, getJSON, traceUrl } from "@/lib/api";
 import type { PromptsResponse, RunEvent, TrajectoryTurn } from "@/lib/types";
 import { TurnBlock } from "./Transcript";
 
 type AgentMode = "code_exec_only" | "hybrid" | "tools_only";
+
+function TraceRef({ traceId }: { traceId: string }) {
+  const href = traceUrl(traceId);
+  if (!href) {
+    return <span className="select-all" title="OpenTelemetry trace id">trace {traceId}</span>;
+  }
+  return (
+    <a href={href} target="_blank" rel="noreferrer" className="underline underline-offset-2" title={traceId}>
+      view trace ↗
+    </a>
+  );
+}
 
 export default function PlaygroundRunner() {
   const [systemPrompt, setSystemPrompt] = useState("");
@@ -14,7 +26,7 @@ export default function PlaygroundRunner() {
   const [toolsYaml, setToolsYaml] = useState("");
   const [running, setRunning] = useState(false);
   const [status, setStatus] = useState("");
-  const [header, setHeader] = useState<{ model?: string }>({});
+  const [header, setHeader] = useState<{ model?: string; traceId?: string }>({});
   const [turns, setTurns] = useState<Record<number, TrajectoryTurn>>({});
   const [terminated, setTerminated] = useState<{ reason: string; turns: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -70,7 +82,7 @@ export default function PlaygroundRunner() {
         setStatus(ev.message || "");
         break;
       case "start":
-        setHeader({ model: ev.model });
+        setHeader({ model: ev.model, traceId: ev.trace_id });
         setStatus(`running · ${ev.model || ""}`);
         break;
       case "system_prompt":
@@ -296,6 +308,11 @@ export default function PlaygroundRunner() {
                 {header.model}
               </span>
             )}
+            {header.traceId && (
+              <span className="font-mono text-[11px] text-[var(--ink-faint)]">
+                <TraceRef traceId={header.traceId} />
+              </span>
+            )}
           </div>
         )}
 
@@ -309,6 +326,12 @@ export default function PlaygroundRunner() {
         {terminated && (
           <div className="clinical-card p-3 font-mono text-[12px] text-[var(--ink-soft)]">
             ended: {terminated.reason} · {terminated.turns} turns
+            {header.traceId && (
+              <>
+                {" · "}
+                <TraceRef traceId={header.traceId} />
+              </>
+            )}
           </div>
         )}
 

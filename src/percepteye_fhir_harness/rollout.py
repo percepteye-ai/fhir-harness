@@ -19,6 +19,7 @@ from .config import FhirConfig, HarnessConfig
 from .fhir.spec import load_tools_file
 from .prompts import default_system_prompt
 from .sandbox.executor import SandboxConfig, TaskSandbox
+from .telemetry.genai import AgentTelemetry, record_completion
 
 logger = logging.getLogger(__name__)
 
@@ -123,29 +124,46 @@ async def run_rollout(
         {"role": "user", "content": user},
     ]
 
-    yield {
-        "type": "start",
-        "rollout_id": rid,
-        "agent_mode": agent_mode.value,
-        "model": model_name,
-        "max_turns": r.max_main_turns,
-    }
-    yield {"type": "system_prompt", "system_prompt": sys_prompt, "instruction": user}
+    telemetry = AgentTelemetry(
+        rollout_id=rid,
+        provider="tinker" if cfg.model.backend == "tinker" else "openai",
+        model=model_name,
+        base_url=cfg.model.base_url,
+        rollout=r,
+        system_prompt=sys_prompt,
+        instruction=user,
+        tools=tools,
+    )
+    trace_ref = {"trace_id": telemetry.trace_id} if telemetry.trace_id else {}
 
-    t0 = time.monotonic()
-    terminating_reason = "max_turns"
+    terminating_reason: Optional[str] = None
     n_turns = 0
+    final_text: Optional[str] = None
+    llm_error: Optional[Exception] = None
+    exit_error: Optional[BaseException] = None
     sandbox: Optional[TaskSandbox] = None
-    if agent_mode != AgentMode.TOOLS_ONLY:
-        sbox_cfg = SandboxConfig(
-            code_exec_timeout_s=r.code_exec_timeout_s,
-            stdout_truncate_bytes=r.stdout_truncate_bytes,
-            job_dir=str(job_dir),
-            env=_fhir_env(cfg.fhir, tools_path, job_dir),
-        )
-        sandbox = await asyncio.to_thread(lambda: TaskSandbox(sbox_cfg).__enter__())
-
     try:
+        yield {
+            "type": "start",
+            "rollout_id": rid,
+            "agent_mode": agent_mode.value,
+            "model": model_name,
+            "max_turns": r.max_main_turns,
+            **trace_ref,
+        }
+        yield {"type": "system_prompt", "system_prompt": sys_prompt, "instruction": user}
+
+        t0 = time.monotonic()
+        if agent_mode != AgentMode.TOOLS_ONLY:
+            sbox_cfg = SandboxConfig(
+                code_exec_timeout_s=r.code_exec_timeout_s,
+                stdout_truncate_bytes=r.stdout_truncate_bytes,
+                job_dir=str(job_dir),
+                env=_fhir_env(cfg.fhir, tools_path, job_dir),
+            )
+            with telemetry.activate():
+                sandbox = await asyncio.to_thread(lambda: TaskSandbox(sbox_cfg).__enter__())
+
         for turn_idx in range(r.max_main_turns):
             if time.monotonic() - t0 > r.wallclock_cap_s:
                 terminating_reason = "wallclock"
@@ -160,19 +178,23 @@ async def run_rollout(
                     extra.setdefault("extra_body", {}).setdefault("chat_template_kwargs", {})[
                         "enable_thinking"
                     ] = False
-                completion = await client.chat.completions.create(
-                    model=model_name,
-                    messages=_to_api_messages(messages_list),
-                    tools=tools,
-                    tool_choice="auto",
-                    temperature=r.temperature,
-                    top_p=r.top_p,
-                    presence_penalty=r.presence_penalty,
-                    max_tokens=r.max_response_tokens,
-                    **extra,
-                )
+                api_messages = _to_api_messages(messages_list)
+                with telemetry.chat(api_messages) as chat:
+                    completion = await client.chat.completions.create(
+                        model=model_name,
+                        messages=api_messages,
+                        tools=tools,
+                        tool_choice="auto",
+                        temperature=r.temperature,
+                        top_p=r.top_p,
+                        presence_penalty=r.presence_penalty,
+                        max_tokens=r.max_response_tokens,
+                        **extra,
+                    )
+                    record_completion(chat, completion)
             except Exception as exc:
                 terminating_reason = "fatal"
+                llm_error = exc
                 yield {"type": "error", "turn": turn_idx, "message": f"LLM call failed: {exc}"}
                 break
 
@@ -192,6 +214,7 @@ async def run_rollout(
                     "finish_reason": choice.finish_reason,
                 }
                 terminating_reason = "final_answer"
+                final_text = msg.content
                 break
 
             tc_summaries = []
@@ -220,17 +243,19 @@ async def run_rollout(
                     args = {}
                 if tool_name == "code_exec":
                     yield {"type": "code", "turn": turn_idx, "code": args.get("code", "")}
-                result_str_full = await asyncio.to_thread(
-                    dispatch,
-                    tool_name,
-                    args,
-                    sandbox=sandbox,
-                    job_dir=job_dir,
-                    fhir_cfg=cfg.fhir,
-                    specs=specs,
-                    agent_mode=agent_mode,
-                    max_tool_result_chars=r.max_tool_result_chars,
-                )
+                with telemetry.activate():  # the thread inherits the context, nesting the tool span
+                    result_str_full = await asyncio.to_thread(
+                        dispatch,
+                        tool_name,
+                        args,
+                        sandbox=sandbox,
+                        job_dir=job_dir,
+                        fhir_cfg=cfg.fhir,
+                        specs=specs,
+                        agent_mode=agent_mode,
+                        max_tool_result_chars=r.max_tool_result_chars,
+                        tool_call_id=tc.id,
+                    )
                 if tool_name == "code_exec" and WRITE_FILE_DISPATCH_SENTINEL in result_str_full:
                     write_file_detected = True
                     result_str_full = result_str_full.replace("\n" + WRITE_FILE_DISPATCH_SENTINEL, "").replace(
@@ -259,12 +284,22 @@ async def run_rollout(
                 penultimate = r.final_turn_hint.format(turn=turn_idx + 1, max=r.max_main_turns)
                 messages_list.append({"role": "user", "content": penultimate})
                 yield {"type": "nudge", "turn": turn_idx, "message": penultimate}
+        terminating_reason = terminating_reason or "max_turns"
+    except BaseException as exc:
+        exit_error = exc
+        raise
     finally:
         if sandbox is not None:
             try:
                 await asyncio.to_thread(lambda: sandbox.__exit__(None, None, None))
             except Exception:
                 pass
+        telemetry.end(
+            terminating_reason=terminating_reason,
+            turns=n_turns,
+            final_text=final_text,
+            error=llm_error or exit_error,
+        )
 
     yield {"type": "terminated", "reason": terminating_reason, "turns": n_turns}
-    yield {"type": "done", "rollout_id": rid, "terminating_reason": terminating_reason}
+    yield {"type": "done", "rollout_id": rid, "terminating_reason": terminating_reason, **trace_ref}

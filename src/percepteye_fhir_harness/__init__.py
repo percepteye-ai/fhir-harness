@@ -2,6 +2,7 @@
 
 from .config import FhirConfig, HarnessConfig, ModelConfig, RolloutConfig, load_config
 from .rollout import run_rollout
+from .telemetry import setup_telemetry, shutdown_telemetry
 
 __all__ = [
     "FhirConfig",
@@ -10,4 +11,6 @@ __all__ = [
     "RolloutConfig",
     "load_config",
     "run_rollout",
+    "setup_telemetry",
+    "shutdown_telemetry",
 ]

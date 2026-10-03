@@ -13,6 +13,7 @@ from urllib.parse import urljoin
 import requests
 
 from ..config import FhirConfig
+from ..telemetry.fhir import fhir_span, record_search_result
 from .spec import ToolSpec
 
 
@@ -94,10 +95,26 @@ class FhirClient:
                 job_dir=job_dir,
             )
         if spec.method == "GET":
-            return self._search(spec, args)
+            searched = [k for k, v in args.items() if v not in (None, "")]
+            with self._span(spec, "search", search_params=searched) as span:
+                result = self._search(spec, args)
+                record_search_result(span, result)
+            return result
         if spec.method == "POST":
-            return self._create(spec, args, job_dir=job_dir)
+            with self._span(spec, "create", virtual=self.cfg.virtual_writes):
+                return self._create(spec, args, job_dir=job_dir)
         raise ValueError(f"unsupported method {spec.method} for {spec.name}")
+
+    def _span(self, spec: ToolSpec, interaction: str, **kwargs: Any):
+        return fhir_span(
+            interaction=interaction,
+            resource=spec.resource,
+            method=spec.method,
+            backend=self.cfg.backend,
+            base_url=self.base,
+            tool_name=spec.name,
+            **kwargs,
+        )
 
     def _search(self, spec: ToolSpec, args: dict[str, Any]) -> Any:
         query: dict[str, Any] = dict(spec.fixed_params)

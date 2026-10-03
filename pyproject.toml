@@ -21,11 +21,15 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
     "httpx>=0.27",
+    "opentelemetry-api>=1.43",
+    "opentelemetry-util-genai>=1.2b0,<2",
 ]
 
 [project.optional-dependencies]
 server = ["fastapi>=0.110", "uvicorn[standard]>=0.27"]
 tinker = ["tinker>=0.23", "tinker-cookbook", "transformers>=4.45"]
+otel = ["opentelemetry-sdk>=1.43", "opentelemetry-exporter-otlp-proto-http>=1.43"]
+dev = ["pytest>=8", "opentelemetry-sdk>=1.43"]
 
 [project.scripts]
 pe-harness = "percepteye_fhir_harness.cli:main"
@@ -35,3 +39,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 percepteye_fhir_harness = ["prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

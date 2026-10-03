@@ -11,7 +11,8 @@ from ..config import FhirConfig
 from ..fhir.client import FhirClient
 from ..fhir.spec import ToolSpec
 from ..sandbox.executor import ExecResult, TaskSandbox
-from .registry import AgentMode
+from ..telemetry.genai import ToolSpan, execute_tool
+from .registry import CODE_EXEC_SCHEMA, AgentMode
 
 logger = logging.getLogger(__name__)
 
@@ -70,10 +71,41 @@ def dispatch(
     specs: list[ToolSpec],
     agent_mode: AgentMode = AgentMode.CODE_EXEC_ONLY,
     max_tool_result_chars: int = 6000,
+    tool_call_id: Optional[str] = None,
 ) -> str:
-    spec_by_name = {s.name: s for s in specs}
+    spec = {s.name: s for s in specs}.get(tool_name)
+    description = CODE_EXEC_SCHEMA["description"] if tool_name == "code_exec" else getattr(spec, "description", None)
+    with execute_tool(tool_name, call_id=tool_call_id, description=description, arguments=args) as span:
+        result = _run_tool(
+            span,
+            tool_name,
+            args,
+            spec,
+            sandbox=sandbox,
+            job_dir=job_dir,
+            fhir_cfg=fhir_cfg,
+            agent_mode=agent_mode,
+            max_tool_result_chars=max_tool_result_chars,
+        )
+        span.set_result(result)
+        return result
+
+
+def _run_tool(
+    span: ToolSpan,
+    tool_name: str,
+    args: dict[str, Any],
+    spec: Optional[ToolSpec],
+    *,
+    sandbox: Optional[TaskSandbox],
+    job_dir: Path,
+    fhir_cfg: FhirConfig,
+    agent_mode: AgentMode,
+    max_tool_result_chars: int,
+) -> str:
     is_fhir_or_file = tool_name != "code_exec"
     if agent_mode == AgentMode.CODE_EXEC_ONLY and is_fhir_or_file and tool_name != "write_file":
+        span.fail("tool_not_allowed")
         args_repr = ", ".join(f"{k}={v!r}" for k, v in list(args.items())[:3])
         return json.dumps({
             "error": (
@@ -86,18 +118,22 @@ def dispatch(
 
     if tool_name == "code_exec":
         if sandbox is None:
+            span.fail("sandbox_unavailable")
             return json.dumps({"error": "code_exec unavailable in tools_only mode"})
         code = args.get("code", "")
         if not str(code).strip():
+            span.fail("invalid_arguments")
             return json.dumps({"error": "code argument is empty"})
         res = sandbox.execute(code)
+        if res.status != "ok":
+            span.fail(res.exception_type or res.status)
         result = _format_exec_result(res, max_chars=max_tool_result_chars)
         if res.write_file_called:
             result = result + "\n" + WRITE_FILE_DISPATCH_SENTINEL
         return result
 
-    spec = spec_by_name.get(tool_name)
     if spec is None:
+        span.fail("unknown_tool")
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
     try:
@@ -112,4 +148,5 @@ def dispatch(
             )
         return result_str
     except Exception as exc:
+        span.fail(exc)
         return json.dumps({"error": str(exc)})
