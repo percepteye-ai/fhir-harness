@@ -44,3 +44,4 @@ percepteye_fhir_harness = ["prompts/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]

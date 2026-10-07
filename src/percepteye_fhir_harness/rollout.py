@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 import uuid
 from pathlib import Path
@@ -104,8 +103,6 @@ async def run_rollout(
     rid = rollout_id or f"run-{uuid.uuid4().hex[:8]}"
     job_dir = Path(r.job_dir) if r.job_dir else Path.cwd() / "jobs" / rid
     job_dir.mkdir(parents=True, exist_ok=True)
-    for key, val in _fhir_env(cfg.fhir, tools_path, job_dir).items():
-        os.environ[key] = val
 
     if openai_client is not None:
         client = openai_client

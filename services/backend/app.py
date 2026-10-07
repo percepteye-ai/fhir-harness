@@ -31,7 +31,12 @@ logger = logging.getLogger("pe_harness")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = os.environ.get("PE_CONFIG", str(REPO_ROOT / "examples" / "rollout.yaml"))
 
-_run_lock = asyncio.Lock()
+# Runs proceed in parallel, each with its own sandbox kernel; beyond this many, new runs queue.
+MAX_CONCURRENT_RUNS = max(1, int(os.environ.get("PE_MAX_CONCURRENT_RUNS", "4")))
+# The system_prompt event repeats the prompts the browser just sent; cap that echo.
+ECHO_LIMIT_CHARS = 20_000
+
+_run_slots = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
 
 
 @asynccontextmanager
@@ -155,12 +160,16 @@ async def playground_run(req: PlaygroundRequest):
         Path(tmp_path).write_text(req.tools_yaml)
 
     async def event_stream():
-        if _run_lock.locked():
-            yield _sse({"type": "queued", "message": "another run is in progress; waiting…"})
-        async with _run_lock:
+        if _run_slots.locked():
+            message = f"{MAX_CONCURRENT_RUNS} runs in progress; waiting for one to finish…"
+            yield _sse({"type": "queued", "message": message})
+        async with _run_slots:
             try:
                 cfg = _base_config()
                 _apply_request(cfg, req, tmp_path)
+                rollout_id = f"playground-{uuid.uuid4().hex[:8]}"
+                if cfg.rollout.job_dir:  # a shared job_dir would mix concurrent runs' outputs
+                    cfg.rollout.job_dir = str(Path(cfg.rollout.job_dir) / rollout_id)
                 instruction = (req.instruction or "").strip() or cfg.resolved_instruction()
                 system_prompt = req.system_prompt
                 if system_prompt is None:
@@ -174,9 +183,9 @@ async def playground_run(req: PlaygroundRequest):
                     cfg,
                     instruction=instruction,
                     system_prompt=system_prompt,
-                    rollout_id=f"playground-{uuid.uuid4().hex[:8]}",
+                    rollout_id=rollout_id,
                 ):
-                    yield _sse(event)
+                    yield _sse(_trim_echo(event))
             except Exception as exc:  # noqa: BLE001
                 logger.exception("playground run failed")
                 yield _sse({"type": "error", "message": str(exc)})
@@ -196,6 +205,17 @@ async def playground_run(req: PlaygroundRequest):
 
 def _sse(payload: Dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, default=str)}\n\n"
+
+
+def _trim_echo(event: Dict[str, Any]) -> Dict[str, Any]:
+    if event.get("type") != "system_prompt":
+        return event
+    trimmed = dict(event)
+    for key in ("system_prompt", "instruction"):
+        text = trimmed.get(key)
+        if isinstance(text, str) and len(text) > ECHO_LIMIT_CHARS:
+            trimmed[key] = text[:ECHO_LIMIT_CHARS] + f"\n…[{len(text) - ECHO_LIMIT_CHARS:,} more chars not echoed]"
+    return trimmed
 
 
 if __name__ == "__main__":

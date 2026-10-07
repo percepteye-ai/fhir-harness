@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,14 +50,10 @@ def _otel_providers():
 
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch):
-    saved_env = dict(os.environ)  # run_rollout exports FHIR settings into os.environ
     monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
     monkeypatch.setattr(genai, "_handler", None)  # re-read the content capture mode
     monkeypatch.setattr(genai, "_capture_content", None)
     _spans.clear()
-    yield
-    os.environ.clear()
-    os.environ.update(saved_env)
 
 
 class _FhirHandler(BaseHTTPRequestHandler):

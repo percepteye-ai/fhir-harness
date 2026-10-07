@@ -66,6 +66,10 @@ YAML keys that are **present** (including `""`) win over env. Omit a key in YAML
 - **`open`** — Open FHIR R4. Optional `PE_FHIR_BEARER_TOKEN` / `PE_FHIR_API_KEY`.
 - `virtual_writes: true` keeps POSTs local (no writes to the live server).
 
+### Large files
+
+The harness sets no size limit on FHIR responses, attachments, sandbox data or files written with `write_file`; 35 MB payloads are covered end to end. What the *model* sees is capped instead: each tool result it reads is cut to `max_tool_result_chars` (sandbox stdout to `stdout_truncate_bytes`), while the full data stays in sandbox variables and on disk. So keep large documents in FHIR or the sandbox workspace and let the agent process them with `code_exec`; pasting a file into the instruction sends it to the LLM, whose context window is far smaller than 30 MB. For heavy processing, raise `code_exec_timeout_s` (60 s per cell) and `wallclock_cap_s` (600 s per run) in `rollout.yaml`.
+
 ## Observability (OpenTelemetry GenAI)
 
 The harness emits OpenTelemetry traces and metrics that follow the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai), produced through OpenTelemetry's [`opentelemetry-util-genai`](https://pypi.org/project/opentelemetry-util-genai/). Both model backends (Tinker and OpenAI-compatible) are covered.
@@ -202,6 +206,8 @@ uvicorn services.backend.app:app --host 0.0.0.0 --port 8010
 
 Check: `curl http://localhost:8010/health`  
 Playground API: `GET /api/prompts`, `POST /api/playground/run` (SSE).
+
+Runs execute in parallel, each with its own sandbox kernel and job directory, so one long or large run does not hold up others. `PE_MAX_CONCURRENT_RUNS` (default 4) caps how many run at once; further runs report `queued` until a slot frees up.
 
 ## Launch UI
 
