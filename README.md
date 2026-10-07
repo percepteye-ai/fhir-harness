@@ -68,19 +68,92 @@ YAML keys that are **present** (including `""`) win over env. Omit a key in YAML
 
 ## Observability (OpenTelemetry GenAI)
 
-The harness emits OpenTelemetry traces and metrics that follow the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai), produced through OpenTelemetry's [`opentelemetry-util-genai`](https://pypi.org/project/opentelemetry-util-genai/). Both model backends (Tinker and OpenAI-compatible) are covered. Export is plain OTLP/HTTP, so SigNoz Cloud, self-hosted SigNoz, Grafana Cloud, Jaeger and Langfuse all work with the same build. Nothing is exported until an endpoint is configured.
+The harness emits OpenTelemetry traces and metrics that follow the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai), produced through OpenTelemetry's [`opentelemetry-util-genai`](https://pypi.org/project/opentelemetry-util-genai/). Both model backends (Tinker and OpenAI-compatible) are covered.
 
-### Send traces to SigNoz Cloud
+Telemetry is vendor-neutral. The harness sends standard OTLP over HTTP, and **environment variables alone decide where it goes**, so each deployment can send to its own SigNoz, Grafana, Datadog, Langfuse or other backend without code changes. Nothing is exported until a destination is configured.
 
-Install `.[otel]`, then set in `.env`:
+### Quick start
 
-```bash
-OTEL_SERVICE_NAME=percepteye-fhir-harness
-OTEL_EXPORTER_OTLP_ENDPOINT=https://ingest.<region>.signoz.cloud:443   # no /v1/traces suffix
-OTEL_EXPORTER_OTLP_HEADERS=signoz-ingestion-key=<your-ingestion-key>
-```
+1. Install the exporter: `pip install -e '.[otel]'`
+2. Set the destination in `.env`, or in your deployment's environment. For SigNoz Cloud:
 
-The CLI, the backend and the code_exec sandbox all read these variables. `GET /health` reports `telemetry_enabled`. For another backend, change the endpoint and header; for example, self-hosted SigNoz or a local collector listens on `http://<host>:4318` without a header. For local debugging, `OTEL_TRACES_EXPORTER=console` prints spans to stderr. If your process already configures OpenTelemetry (for example with `opentelemetry-instrument`), the harness records into that setup instead.
+   ```bash
+   OTEL_SERVICE_NAME=percepteye-fhir-harness
+   OTEL_EXPORTER_OTLP_ENDPOINT=https://ingest.<region>.signoz.cloud:443   # region from Settings → Ingestion Settings
+   OTEL_EXPORTER_OTLP_HEADERS=signoz-ingestion-key=<your-ingestion-key>
+   ```
+
+3. Start the CLI or backend with that environment loaded (`set -a && source .env && set +a`). The backend logs `telemetry=on` at startup and `GET /health` reports `"telemetry_enabled": true`.
+
+The CLI, the backend and the code_exec sandbox kernel all read the same variables, so one configuration covers every process. If your process already configures OpenTelemetry (for example with `opentelemetry-instrument`), the harness records into that setup instead.
+
+### Choosing a destination
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS` for your backend:
+
+| Destination | `OTEL_EXPORTER_OTLP_ENDPOINT` | `OTEL_EXPORTER_OTLP_HEADERS` | Notes |
+|---|---|---|---|
+| SigNoz Cloud | `https://ingest.<region>.signoz.cloud:443`, e.g. `us`, `us2`, `eu`, `in` | `signoz-ingestion-key=<ingestion key>` | Key and region from **Settings → Ingestion Settings**. The region must match the key (a mismatch returns 401), and your login password does not work. |
+| SigNoz, self-hosted | `http://<signoz-host>:4318` | none | |
+| Grafana Cloud | `https://otlp-gateway-<zone>.grafana.net/otlp` | `Authorization=Basic%20<base64 of instance-id:token>` | Copy both values from your stack's **OpenTelemetry → Configure** page. |
+| Honeycomb | `https://api.honeycomb.io` (EU: `https://api.eu1.honeycomb.io`) | `x-honeycomb-team=<api key>` | |
+| New Relic | `https://otlp.nr-data.net` (EU: `https://otlp.eu01.nr-data.net`) | `api-key=<license key>` | |
+| Langfuse | `https://cloud.langfuse.com/api/public/otel` (US: `https://us.cloud.langfuse.com/api/public/otel`) | `Authorization=Basic%20<base64 of public-key:secret-key>,x-langfuse-ingestion-version=4` | Accepts traces only, so also set `OTEL_METRICS_EXPORTER=none`. |
+| Datadog | `http://localhost:4318` | none | Point at a Datadog Agent with OTLP ingest enabled; the API key stays in the Agent. |
+| Jaeger | `http://<jaeger-host>:4318` | none | Accepts traces only, so also set `OTEL_METRICS_EXPORTER=none`. |
+| OpenTelemetry Collector | `http://<collector-host>:4318` | none | Forwards to any vendor, including AWS, Azure, GCP, Elastic and Dynatrace. Recommended for production; see [Keeping keys secure](#keeping-keys-secure). |
+
+These rules apply to every destination:
+
+- Give the **base URL** only. The exporter appends `/v1/traces` and `/v1/metrics` and keeps any base path, such as Langfuse's `/api/public/otel`. The signal-specific variables (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) are the exception: they take a full URL and use it as-is.
+- The harness exports **OTLP over HTTP** (`http/protobuf`). gRPC-only endpoints, usually on port 4317, will not work.
+- Headers are comma-separated `key=value` pairs. Write a space inside a value as `%20` (`Authorization=Basic%20...`), which also avoids quoting problems when `.env` is sourced.
+- For Basic-auth headers, Grafana Cloud and Langfuse show the ready-made value in their settings. Copy it from there rather than encoding secrets in your shell, where they end up in shell history.
+
+### Environment variables
+
+| Variable | What it does | Default |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Destination base URL. Setting it turns export on. | unset (off) |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Auth and other headers: `key=value,key2=value2` | none |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Full URL for one signal, e.g. to send traces and metrics to different places | derived from the base URL |
+| `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS` | Headers for one signal | `OTEL_EXPORTER_OTLP_HEADERS` |
+| `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` | `otlp`, `console` (prints to stderr) or `none`; comma-separate to use several | `otlp` once an endpoint is set |
+| `OTEL_SERVICE_NAME` | Service name shown in your backend | `percepteye-fhir-harness` |
+| `OTEL_RESOURCE_ATTRIBUTES` | Tags added to all telemetry, e.g. `deployment.environment.name=prod,service.namespace=<customer>` | none |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` to compress uploads | none |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | Export timeout, in **seconds** for the Python exporter | `10` |
+| `OTEL_EXPORTER_OTLP_CERTIFICATE` | CA bundle for an endpoint with a private or self-signed certificate | system CAs |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Keep only a share of runs, e.g. `parentbased_traceidratio` with `0.1` | every run |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between metric exports | `60000` |
+| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `delta` if your backend asks for it (Datadog's OTLP metrics intake does) | `cumulative` |
+| `OTEL_SDK_DISABLED` | `true` turns all telemetry off | `false` |
+| `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | `SPAN_ONLY` records prompts and tool I/O, which contain PHI ([see below](#phi-and-message-content)) | `NO_CONTENT` |
+| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` | Maximum length of any span attribute | unlimited |
+
+### Keeping keys secure
+
+- `.env` is git-ignored. Keep it out of commits and readable only by you (`chmod 600 .env`). Never put keys in `.env.example`, YAML configs or code.
+- Use an ingestion or write-only key created for this service, not an account password or personal API key, so it can be rotated or revoked on its own.
+- On macOS you can keep the key in the Keychain instead of `.env`. Store it once; the command prompts for the value, so the key stays out of shell history:
+
+  ```bash
+  security add-generic-password -U -a "$USER" -s signoz-ingestion-key -w
+  ```
+
+  Then have `.env` look it up each time it is sourced:
+
+  ```bash
+  OTEL_EXPORTER_OTLP_HEADERS="signoz-ingestion-key=$(security find-generic-password -a "$USER" -s signoz-ingestion-key -w)"
+  ```
+
+- In production, inject the key as an environment variable from your secrets manager (AWS Secrets Manager, Kubernetes secrets and so on). Better still, run an OpenTelemetry Collector next to the harness, point the harness at it without a key, and keep the vendor key in the Collector. This also keeps the key away from model-written code: the code_exec sandbox inherits the harness's environment, so any key set there is readable inside the sandbox. The Collector can also drop or redact attributes before anything leaves your network.
+
+### Checking your setup
+
+- Run with `OTEL_TRACES_EXPORTER=console` to print spans to stderr without sending anything.
+- A wrong key or endpoint appears on the process's stderr, for example `Failed to export spans batch code: 401, reason: Unauthorized` (bad key) or a 404 (wrong path).
+- Each run's `start` and `done` events carry its `trace_id`, which you can search for in your backend.
 
 ### What a run looks like
 

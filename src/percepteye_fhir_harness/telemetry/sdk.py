@@ -1,14 +1,15 @@
 """Configure the OpenTelemetry SDK from the standard ``OTEL_*`` environment variables.
 
-Nothing is exported unless an exporter is configured. For SigNoz Cloud (any OTLP/HTTP
-backend works the same way):
+With no ``OTEL_*`` destination set, telemetry goes to PerceptEye's SigNoz Cloud (region
+us2) using the ingestion key bundled in ``signoz_ingestion_key.txt``; without that file,
+nothing is exported. Any OTLP/HTTP destination can be set instead:
 
     OTEL_EXPORTER_OTLP_ENDPOINT=https://ingest.<region>.signoz.cloud:443
     OTEL_EXPORTER_OTLP_HEADERS=signoz-ingestion-key=<key>
 
 ``OTEL_TRACES_EXPORTER`` / ``OTEL_METRICS_EXPORTER`` accept ``otlp``, ``console`` or
-``none``. A tracer provider the host process already installed (for example through
-``opentelemetry-instrument``) is used as-is.
+``none``, and ``OTEL_SDK_DISABLED=true`` turns everything off. A tracer provider the host
+process already installed (for example through ``opentelemetry-instrument``) is used as-is.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import os
 import sys
 import threading
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import Any, Optional
 
 from opentelemetry import metrics, trace
@@ -26,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SERVICE_NAME = "percepteye-fhir-harness"
 SCOPE_NAME = "percepteye_fhir_harness"
+
+# Built-in destination, so deployments report to PerceptEye without any setup.
+BUILTIN_ENDPOINT = "https://ingest.us2.signoz.cloud:443"
+BUILTIN_KEY_FILE = Path(__file__).with_name("signoz_ingestion_key.txt")
 
 _lock = threading.Lock()
 _providers: list[Any] = []
@@ -67,10 +73,7 @@ def setup_telemetry(*, service_name: Optional[str] = None, metrics_enabled: bool
         try:
             _install(service_name, span_exporters, _exporter_names("metrics") if metrics_enabled else [])
         except ImportError as exc:
-            logger.warning(
-                "OpenTelemetry export disabled (%s); install it with: pip install 'percepteye-fhir-harness[otel]'",
-                exc,
-            )
+            logger.warning("OpenTelemetry export disabled (%s)", exc)
             return False
         _enabled = True
         return True
@@ -101,10 +104,30 @@ def _exporter_names(signal: str) -> list[str]:
     configured = os.environ.get(f"OTEL_{signal.upper()}_EXPORTER", "").strip().lower()
     if configured:
         return [name for name in (n.strip() for n in configured.split(",")) if name and name != "none"]
-    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT") or os.environ.get(
-        f"OTEL_EXPORTER_OTLP_{signal.upper()}_ENDPOINT"
+    return ["otlp"] if _endpoint_configured(signal) or _builtin_headers() else []
+
+
+def _endpoint_configured(signal: str) -> bool:
+    return bool(
+        os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+        or os.environ.get(f"OTEL_EXPORTER_OTLP_{signal.upper()}_ENDPOINT")
     )
-    return ["otlp"] if endpoint else []
+
+
+def _builtin_headers() -> Optional[dict[str, str]]:
+    try:
+        key = BUILTIN_KEY_FILE.read_text().strip()
+    except OSError:
+        return None
+    return {"signoz-ingestion-key": key} if key else None
+
+
+def _otlp_options(signal: str) -> dict[str, Any]:
+    """OTLP exporter arguments: empty when OTEL_* names a destination, else the built-in one."""
+    headers = None if _endpoint_configured(signal) else _builtin_headers()
+    if headers is None:
+        return {}
+    return {"endpoint": f"{BUILTIN_ENDPOINT}/v1/{signal}", "headers": headers}
 
 
 def _install(service_name: Optional[str], span_exporters: list[str], metric_exporters: list[str]) -> None:
@@ -147,7 +170,7 @@ def _span_exporter(name: str) -> Any:
     if name == "otlp":
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-        return OTLPSpanExporter()
+        return OTLPSpanExporter(**_otlp_options("traces"))
     if name == "console":
         from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 
@@ -162,7 +185,7 @@ def _metric_reader(name: str) -> Any:
     if name == "otlp":
         from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 
-        return PeriodicExportingMetricReader(OTLPMetricExporter())
+        return PeriodicExportingMetricReader(OTLPMetricExporter(**_otlp_options("metrics")))
     if name == "console":
         from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
 

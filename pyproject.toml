@@ -22,6 +22,8 @@ dependencies = [
     "uvicorn[standard]>=0.27",
     "httpx>=0.27",
     "opentelemetry-api>=1.43",
+    "opentelemetry-sdk>=1.43",
+    "opentelemetry-exporter-otlp-proto-http>=1.43",
     "opentelemetry-util-genai>=1.2b0,<2",
 ]
 
