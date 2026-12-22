@@ -38,6 +38,7 @@ class SandboxConfig:
     job_dir: Optional[str] = None
     extra_globals: Dict[str, Any] = field(default_factory=dict)
     env: Dict[str, str] = field(default_factory=dict)
+    chart_file: Optional[str] = None  # JSON loaded into the kernel as `chart`
 
 
 def _truncate(text: str, max_chars: int) -> str:
@@ -50,6 +51,8 @@ def _truncate(text: str, max_chars: int) -> str:
 def _build_setup_cell(cfg: SandboxConfig) -> str:
     env_lines = "\n".join(f"_os.environ[{k!r}] = {v!r}" for k, v in cfg.env.items() if v)
     extra_lines = "\n".join(f"{k} = {v!r}" for k, v in (cfg.extra_globals or {}).items())
+    if cfg.chart_file:
+        extra_lines += f"\nwith open({cfg.chart_file!r}) as _fh:\n    chart = json.load(_fh)"
     return f"""\
 import os as _os
 import json, re, math, statistics, datetime, collections

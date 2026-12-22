@@ -14,6 +14,7 @@ from openai import AsyncOpenAI
 
 from .agent.dispatch import WRITE_FILE_DISPATCH_SENTINEL, dispatch
 from .agent.registry import AgentMode, openai_tools
+from .chart import Chart
 from .config import FhirConfig, HarnessConfig
 from .fhir.spec import load_tools_file
 from .prompts import default_system_prompt
@@ -70,11 +71,36 @@ def _fhir_env(fhir: FhirConfig, tools_file: Path, job_dir: Path) -> dict[str, st
             env["AWS_ACCESS_KEY_ID"] = fhir.access_key_id
         if fhir.secret_access_key:
             env["AWS_SECRET_ACCESS_KEY"] = fhir.secret_access_key
+    env["PE_FHIR_TIMEOUT_S"] = str(fhir.timeout_s)
+    env["PE_FHIR_SEARCH_TIMEOUT_S"] = str(fhir.search_timeout_s)
+    env["PE_FHIR_READ_RETRIES"] = str(fhir.read_retries)
     if fhir.bearer_token:
         env["PE_FHIR_BEARER_TOKEN"] = fhir.bearer_token
     if fhir.api_key:
         env["PE_FHIR_API_KEY"] = fhir.api_key
     return {k: v for k, v in env.items() if v}
+
+
+class _OutOfTime(Exception):
+    """The rollout reached wallclock_cap_s during a model call."""
+
+
+class _LoopLag:
+    """Longest event-loop stall during a call: tells our own blocking apart from a slow model."""
+
+    async def _watch(self) -> None:
+        while True:
+            before = time.monotonic()
+            await asyncio.sleep(0.05)
+            self.worst = max(self.worst, time.monotonic() - before - 0.05)
+
+    def __enter__(self) -> "_LoopLag":
+        self.worst = 0.0
+        self._task = asyncio.ensure_future(self._watch())
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._task.cancel()
 
 
 async def run_rollout(
@@ -84,6 +110,7 @@ async def run_rollout(
     system_prompt: Optional[str] = None,
     openai_client: Optional[Any] = None,
     rollout_id: Optional[str] = None,
+    chart: Optional[Chart] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     r = cfg.rollout
     user = (instruction if instruction is not None else cfg.resolved_instruction()).strip()
@@ -99,10 +126,22 @@ async def run_rollout(
     specs = load_tools_file(tools_path)
     agent_mode = AgentMode(r.agent_mode)
     tools = openai_tools(agent_mode, specs)
+    direct_searches = (
+        set() if agent_mode == AgentMode.CODE_EXEC_ONLY
+        else {s.name for s in specs if s.kind == "fhir" and s.method == "GET"}
+    )
 
     rid = rollout_id or f"run-{uuid.uuid4().hex[:8]}"
     job_dir = Path(r.job_dir) if r.job_dir else Path.cwd() / "jobs" / rid
     job_dir.mkdir(parents=True, exist_ok=True)
+
+    chart_file: Optional[Path] = None
+    if chart is not None:
+        in_sandbox = agent_mode != AgentMode.TOOLS_ONLY
+        user += "\n\n" + chart.summary(r.chart_summary_chars, in_sandbox=in_sandbox)
+        if in_sandbox:
+            chart_file = (job_dir / "chart.json").resolve()
+            chart.save(chart_file)
 
     if openai_client is not None:
         client = openai_client
@@ -111,6 +150,7 @@ async def run_rollout(
         from .llm.tinker_sampling import TinkerSamplingChatClient
 
         client = TinkerSamplingChatClient.from_config(cfg)
+        client.warm_up()  # loads while the sandbox starts
         model_name = cfg.model.sampler_path or cfg.model.base_model
     else:
         client = AsyncOpenAI(base_url=cfg.model.base_url, api_key=cfg.model.api_key or "EMPTY")
@@ -151,18 +191,23 @@ async def run_rollout(
         yield {"type": "system_prompt", "system_prompt": sys_prompt, "instruction": user}
 
         t0 = time.monotonic()
+        deadline = t0 + r.wallclock_cap_s
+        wrap_up_from = t0 + r.wallclock_cap_s * r.wrap_up_at
+        wrap_up_sent = tools_used = tools_nudged = was_truncated = False
+        model_s = tool_s = 0.0
         if agent_mode != AgentMode.TOOLS_ONLY:
             sbox_cfg = SandboxConfig(
                 code_exec_timeout_s=r.code_exec_timeout_s,
                 stdout_truncate_bytes=r.stdout_truncate_bytes,
                 job_dir=str(job_dir),
                 env=_fhir_env(cfg.fhir, tools_path, job_dir),
+                chart_file=str(chart_file) if chart_file else None,
             )
             with telemetry.activate():
                 sandbox = await asyncio.to_thread(lambda: TaskSandbox(sbox_cfg).__enter__())
 
         for turn_idx in range(r.max_main_turns):
-            if time.monotonic() - t0 > r.wallclock_cap_s:
+            if time.monotonic() >= deadline:
                 terminating_reason = "wallclock"
                 break
             try:
@@ -176,19 +221,41 @@ async def run_rollout(
                         "enable_thinking"
                     ] = False
                 api_messages = _to_api_messages(messages_list)
-                with telemetry.chat(api_messages) as chat:
-                    completion = await client.chat.completions.create(
-                        model=model_name,
-                        messages=api_messages,
-                        tools=tools,
-                        tool_choice="auto",
-                        temperature=r.temperature,
-                        top_p=r.top_p,
-                        presence_penalty=r.presence_penalty,
-                        max_tokens=r.max_response_tokens,
-                        **extra,
-                    )
-                    record_completion(chat, completion)
+                call_started = time.monotonic()
+                for attempt in range(1, r.llm_attempts + 1):
+                    limit = min(r.llm_timeout_s, deadline - time.monotonic())
+                    try:
+                        with telemetry.chat(api_messages) as chat, _LoopLag() as lag:
+                            completion = await asyncio.wait_for(
+                                client.chat.completions.create(
+                                    model=model_name,
+                                    messages=api_messages,
+                                    tools=tools,
+                                    tool_choice="auto",
+                                    temperature=r.temperature,
+                                    top_p=r.top_p,
+                                    presence_penalty=r.presence_penalty,
+                                    max_tokens=r.max_response_tokens,
+                                    **extra,
+                                ),
+                                timeout=max(0.0, limit),
+                            )
+                            record_completion(chat, completion)
+                        break
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "rollout=%s turn=%d model call hit its %.0fs limit (attempt %d of %d)",
+                            rid, turn_idx + 1, limit, attempt, r.llm_attempts,
+                        )
+                        if hasattr(client, "reconnect"):
+                            client.reconnect()
+                        if time.monotonic() >= deadline:
+                            raise _OutOfTime from None
+                        if attempt == r.llm_attempts:
+                            raise TimeoutError(f"no reply within {limit:.0f}s, {attempt} attempts") from None
+            except _OutOfTime:
+                terminating_reason = "wallclock"
+                break
             except Exception as exc:
                 terminating_reason = "fatal"
                 llm_error = exc
@@ -200,6 +267,20 @@ async def run_rollout(
             msg = choice.message
             tool_calls = msg.tool_calls or []
             n_turns = turn_idx + 1
+            call_s = time.monotonic() - call_started
+            model_s += call_s
+            usage = completion.usage
+            timing = {
+                "model_s": round(call_s, 3),
+                "loop_lag_s": round(lag.worst, 3),
+                "prompt_tokens": usage.prompt_tokens if usage else None,
+                "completion_tokens": usage.completion_tokens if usage else None,
+            }
+            logger.info(
+                "rollout=%s turn=%d model_s=%.2f loop_lag_s=%.2f prompt_tokens=%s completion_tokens=%s finish=%s",
+                rid, n_turns, call_s, lag.worst, timing["prompt_tokens"], timing["completion_tokens"],
+                choice.finish_reason,
+            )
 
             if not tool_calls:
                 yield {
@@ -209,7 +290,23 @@ async def run_rollout(
                     "thinking": _extract_thinking(msg),
                     "tool_calls": [],
                     "finish_reason": choice.finish_reason,
+                    **timing,
                 }
+                hint = None
+                if choice.finish_reason == "length":  # cut off mid-thought, so not an answer
+                    if was_truncated:
+                        terminating_reason = "truncated"
+                        break
+                    was_truncated, hint = True, r.truncated_hint
+                elif r.require_tool_use and chart is None and not tools_used and not tools_nudged:
+                    tools_nudged, hint = True, r.use_tools_hint
+                if hint and turn_idx < r.max_main_turns - 1:
+                    messages_list.append({"role": "user", "content": hint})
+                    yield {"type": "nudge", "turn": turn_idx, "message": hint}
+                    continue
+                if choice.finish_reason == "length":
+                    terminating_reason = "truncated"
+                    break
                 terminating_reason = "final_answer"
                 final_text = msg.content
                 break
@@ -228,7 +325,9 @@ async def run_rollout(
                 "thinking": _extract_thinking(msg),
                 "tool_calls": tc_summaries,
                 "finish_reason": choice.finish_reason,
+                **timing,
             }
+            tools_used, was_truncated = True, False
 
             first_tool = True
             write_file_detected = False
@@ -240,8 +339,11 @@ async def run_rollout(
                     args = {}
                 if tool_name == "code_exec":
                     yield {"type": "code", "turn": turn_idx, "code": args.get("code", "")}
+                tool_started = time.monotonic()
+                # At least 5s, so an answer that arrives right at the deadline still gets saved.
+                tool_limit = max(5, min(r.code_exec_timeout_s, int(deadline - tool_started)))
                 with telemetry.activate():  # the thread inherits the context, nesting the tool span
-                    result_str_full = await asyncio.to_thread(
+                    work = asyncio.to_thread(
                         dispatch,
                         tool_name,
                         args,
@@ -252,8 +354,19 @@ async def run_rollout(
                         agent_mode=agent_mode,
                         max_tool_result_chars=r.max_tool_result_chars,
                         tool_call_id=tc.id,
+                        timeout_s=tool_limit,
                     )
-                if tool_name == "code_exec" and WRITE_FILE_DISPATCH_SENTINEL in result_str_full:
+                    if tool_name in direct_searches:  # paging and retries can outlast tool_limit
+                        try:
+                            result_str_full = await asyncio.wait_for(work, tool_limit)
+                        except asyncio.TimeoutError:
+                            result_str_full = json.dumps({"error": f"search timed out after {tool_limit}s"})
+                    else:  # the sandbox enforces timeout_s; a write must not be abandoned halfway
+                        result_str_full = await work
+                call_s = time.monotonic() - tool_started
+                tool_s += call_s
+                logger.info("rollout=%s turn=%d tool=%s tool_s=%.2f", rid, n_turns, tool_name, call_s)
+                if tool_name in ("code_exec", "write_file") and WRITE_FILE_DISPATCH_SENTINEL in result_str_full:
                     write_file_detected = True
                     result_str_full = result_str_full.replace("\n" + WRITE_FILE_DISPATCH_SENTINEL, "").replace(
                         WRITE_FILE_DISPATCH_SENTINEL, ""
@@ -272,16 +385,24 @@ async def run_rollout(
                     "tool_call_id": tc.id,
                     "content": result_str_hist,
                 })
-                yield {"type": "tool_result", "turn": turn_idx, "tool": tool_name, "result": result_str_full}
+                yield {"type": "tool_result", "turn": turn_idx, "tool": tool_name, "result": result_str_full, "tool_s": round(call_s, 3)}
 
             if write_file_detected:
                 terminating_reason = "write_file_complete"
                 break
-            if turn_idx == r.max_main_turns - 2:
+            if not wrap_up_sent and time.monotonic() >= wrap_up_from:
+                wrap_up_sent = True
+                messages_list.append({"role": "user", "content": r.wrap_up_hint})
+                yield {"type": "nudge", "turn": turn_idx, "message": r.wrap_up_hint}
+            elif turn_idx == r.max_main_turns - 2:
                 penultimate = r.final_turn_hint.format(turn=turn_idx + 1, max=r.max_main_turns)
                 messages_list.append({"role": "user", "content": penultimate})
                 yield {"type": "nudge", "turn": turn_idx, "message": penultimate}
         terminating_reason = terminating_reason or "max_turns"
+        logger.info(
+            "rollout=%s reason=%s turns=%d total_s=%.1f model_s=%.1f tool_s=%.1f",
+            rid, terminating_reason, n_turns, time.monotonic() - t0, model_s, tool_s,
+        )
     except BaseException as exc:
         exit_error = exc
         raise

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from ..config import FhirConfig
 from ..telemetry.fhir import fhir_span, record_search_result
@@ -68,6 +71,17 @@ class FhirClient:
         self.base = (cfg.base_url or "").rstrip("/") + "/"
         self.session = requests.Session()
         self.session.headers.update({"Accept": "application/fhir+json"})
+        retry = Retry(
+            total=cfg.read_retries,
+            backoff_factor=0.3,
+            status_forcelist=(429, 502, 503, 504),
+            allowed_methods=("GET",),  # repeating a POST could create a duplicate order
+            raise_on_status=False,
+            respect_retry_after_header=False,  # the server must not choose how long we wait
+        )
+        for scheme in ("https://", "http://"):
+            self.session.mount(scheme, HTTPAdapter(max_retries=retry, pool_maxsize=16))
+        self._timeout = (min(10, cfg.timeout_s), cfg.timeout_s)  # connect, read
         if cfg.backend == "aws":
             from requests_aws4auth import AWS4Auth
 
@@ -105,6 +119,17 @@ class FhirClient:
                 return self._create(spec, args, job_dir=job_dir)
         raise ValueError(f"unsupported method {spec.method} for {spec.name}")
 
+    def read(self, resource: str, resource_id: str) -> Any:
+        with fhir_span(
+            interaction="read", resource=resource, method="GET", backend=self.cfg.backend,
+            base_url=self.base, tool_name="chart",
+        ):
+            resp = self.session.get(
+                urljoin(self.base, f"{resource}/{quote(resource_id, safe='')}"), timeout=self._timeout
+            )
+            resp.raise_for_status()
+            return resp.json()
+
     def _span(self, spec: ToolSpec, interaction: str, **kwargs: Any):
         return fhir_span(
             interaction=interaction,
@@ -135,8 +160,9 @@ class FhirClient:
         url = urljoin(self.base, spec.resource)
         entries: list[Any] = []
         pages = 0
-        while url and pages < page_limit:
-            resp = self.session.get(url, params=query if pages == 0 else None, timeout=60)
+        stop_at = time.monotonic() + self.cfg.search_timeout_s
+        while url and pages < page_limit and time.monotonic() < stop_at:
+            resp = self.session.get(url, params=query if pages == 0 else None, timeout=self._timeout)
             resp.raise_for_status()
             bundle = resp.json()
             for e in bundle.get("entry") or []:
@@ -157,6 +183,7 @@ class FhirClient:
             "entry": [{"resource": e} for e in entries],
             "entries": entries,
             "pages": pages,
+            "truncated": bool(url),  # stopped early with more on the server
         }
 
     def _create(self, spec: ToolSpec, args: dict[str, Any], *, job_dir: Optional[str] = None) -> Any:
@@ -191,7 +218,7 @@ class FhirClient:
             url,
             json=body,
             headers={"Content-Type": "application/fhir+json"},
-            timeout=60,
+            timeout=self._timeout,
         )
         resp.raise_for_status()
         if resp.content:

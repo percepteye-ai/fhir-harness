@@ -70,6 +70,32 @@ YAML keys that are **present** (including `""`) win over env. Omit a key in YAML
 
 The harness sets no size limit on FHIR responses, attachments, sandbox data or files written with `write_file`; 35 MB payloads are covered end to end. What the *model* sees is capped instead: each tool result it reads is cut to `max_tool_result_chars` (sandbox stdout to `stdout_truncate_bytes`), while the full data stays in sandbox variables and on disk. So keep large documents in FHIR or the sandbox workspace and let the agent process them with `code_exec`; pasting a file into the instruction sends it to the LLM, whose context window is far smaller than 30 MB. For heavy processing, raise `code_exec_timeout_s` (60 s per cell) and `wallclock_cap_s` (600 s per run) in `rollout.yaml`.
 
+### Speed and time limits
+
+Every wait has a limit, set in `rollout.yaml`:
+
+| Setting | Default | What it limits |
+|---|---|---|
+| `rollout.wallclock_cap_s` | 600 | The whole rollout. Model and tool calls in progress are cut off; it ends with reason `wallclock` |
+| `rollout.wrap_up_at` | 0.75 | Share of that time after which the model is told to write its answer |
+| `rollout.llm_timeout_s`, `llm_attempts` | 120, 2 | One model call, and tries before the rollout ends as `fatal` |
+| `rollout.code_exec_timeout_s` | 60 | One `code_exec` cell |
+| `fhir.timeout_s`, `search_timeout_s`, `read_retries` | 30, 45, 2 | One FHIR request; one search across its pages; retries (reads only) |
+
+To save turns, fetch the chart once and give it to every section:
+
+```python
+chart = await fetch_chart(cfg, patient_id)  # every patient search in tools.yaml, in parallel
+async for event in run_rollout(cfg, instruction=section_prompt, chart=chart):
+    ...
+```
+
+The model gets a compact summary, and the full results are in the sandbox as `chart`. Failed or incomplete searches are marked as such. This changes what the model sees, so compare output quality before using it for patients. Without a chart, `rollout.require_tool_use: true` sends an answer back once if the model gave it before using any tool.
+
+A reply cut off at `max_response_tokens` is retried once and then ends as `truncated`; it is not treated as an answer.
+
+Each turn is logged with `model_s`, `loop_lag_s` and token counts, and each tool call with `tool_s` (also on the `assistant` and `tool_result` events). High `loop_lag_s` means this process was blocked; high `model_s` with few tokens and low lag means the model server was queueing.
+
 ## Observability (OpenTelemetry GenAI)
 
 The harness emits OpenTelemetry traces and metrics that follow the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai), produced through OpenTelemetry's [`opentelemetry-util-genai`](https://pypi.org/project/opentelemetry-util-genai/). Both model backends (Tinker and OpenAI-compatible) are covered.
@@ -208,6 +234,8 @@ Check: `curl http://localhost:8010/health`
 Playground API: `GET /api/prompts`, `POST /api/playground/run` (SSE).
 
 Runs execute in parallel, each with its own sandbox kernel and job directory, so one long or large run does not hold up others. `PE_MAX_CONCURRENT_RUNS` (default 4) caps how many run at once; further runs report `queued` until a slot frees up.
+
+Rollouts in one process share a Tinker client and tokenizer per checkpoint, loaded once in a background thread. The backend starts that load at boot. If you call `run_rollout` from your own service, keep the process alive between requests, and call `TinkerSamplingChatClient.from_config(cfg).warm_up()` at boot to spare the first request the wait.
 
 ## Launch UI
 

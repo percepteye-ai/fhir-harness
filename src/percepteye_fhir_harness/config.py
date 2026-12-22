@@ -55,6 +55,9 @@ class FhirConfig(BaseModel):
     access_key_id: Optional[str] = Field(default_factory=lambda: os.environ.get("AWS_ACCESS_KEY_ID"))
     secret_access_key: Optional[str] = Field(default_factory=lambda: os.environ.get("AWS_SECRET_ACCESS_KEY"))
     virtual_writes: bool = False
+    timeout_s: float = 30  # per HTTP request, not per search
+    search_timeout_s: float = 45  # stop following pages after this long; the result says so
+    read_retries: int = 2  # GET only: connection errors, 429 and 502-504
     tools_file: Optional[str] = None
 
     @field_validator("backend", mode="before")
@@ -75,7 +78,17 @@ class RolloutConfig(BaseModel):
     system_prompt_file: Optional[str] = None
     agent_mode: Literal["code_exec_only", "hybrid", "tools_only"] = "code_exec_only"
     max_main_turns: int = 30
+    # Hard limit for the whole rollout: model and tool calls are cut off when it is reached.
     wallclock_cap_s: int = 600
+    # After this share of wallclock_cap_s, tell the model to stop exploring and write its answer.
+    wrap_up_at: float = 0.75
+    # Limit for one model call, and how many times to try a call that hits it.
+    llm_timeout_s: float = 120
+    llm_attempts: int = 2
+    # If the model answers before using any tool, ask it once to look at the chart. Without this
+    # the caller has to notice and start the rollout again. Not applied when a chart is supplied.
+    require_tool_use: bool = False
+    chart_summary_chars: int = 16_000
     code_exec_timeout_s: int = 60
     max_tool_result_chars: int = 6000
     stdout_truncate_bytes: int = 8192
@@ -92,6 +105,18 @@ class RolloutConfig(BaseModel):
         "[Turn {turn}/{max} — NEXT IS YOUR FINAL TURN. "
         "On your next response you MUST call write_file to submit your answer, "
         "even if your analysis is incomplete.]"
+    )
+    wrap_up_hint: str = (
+        "[TIME IS NEARLY UP. Stop gathering data. On your next response you MUST call write_file "
+        "to submit your answer, and state in it anything you could not check.]"
+    )
+    truncated_hint: str = (
+        "[Your last response was cut off at the length limit. Think briefly and make your next "
+        "tool call or give your answer now.]"
+    )
+    use_tools_hint: str = (
+        "[You have not looked at the patient's chart yet. Use the tools to retrieve the data, "
+        "then complete the task.]"
     )
 
 

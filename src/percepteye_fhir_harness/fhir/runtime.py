@@ -25,6 +25,9 @@ def _cfg_from_env() -> FhirConfig:
         secret_access_key=os.environ.get("AWS_SECRET_ACCESS_KEY"),
         virtual_writes=os.environ.get("VIRTUAL_FHIR_MODE", "0") == "1",
         tools_file=os.environ.get("PE_TOOLS_FILE"),
+        timeout_s=float(os.environ.get("PE_FHIR_TIMEOUT_S") or 30),
+        search_timeout_s=float(os.environ.get("PE_FHIR_SEARCH_TIMEOUT_S") or 45),
+        read_retries=int(os.environ.get("PE_FHIR_READ_RETRIES") or 2),
     )
 
 

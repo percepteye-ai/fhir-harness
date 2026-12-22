@@ -1,0 +1,157 @@
+"""Fetch a patient's chart once, in parallel, and share it between rollouts.
+
+Without this, every rollout spends most of its turns on the same searches, one per model
+call. ``fetch_chart`` runs every patient search in tools.yaml at once; pass the result to
+``run_rollout(chart=...)`` for each section.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from .config import HarnessConfig
+from .fhir.client import FhirClient
+from .fhir.spec import load_tools_file
+
+logger = logging.getLogger(__name__)
+
+_INTRO = """## Chart data already loaded
+
+These searches have already been run for this patient. Do not repeat them.{where}
+A search marked FAILED or INCOMPLETE is missing data: run it yourself if you need it, and
+never read it as "none on file"."""
+_IN_SANDBOX = """
+Full FHIR results are in the sandbox variable `chart`, keyed by the names below, for
+example chart['patient'] or chart['{example}']['entries']."""
+
+
+@dataclass
+class Chart:
+    patient_id: str
+    results: dict[str, Any] = field(default_factory=dict)  # tool name -> search result
+    errors: dict[str, str] = field(default_factory=dict)  # tool name -> error, without PHI
+    seconds: float = 0.0
+
+    def save(self, path: Path) -> None:
+        path.write_text(json.dumps({**self.results, "errors": self.errors}, default=str))
+
+    def summary(self, max_chars: int = 16_000, *, in_sandbox: bool = True) -> str:
+        """Compact text for the prompt. Anything left out is counted, never dropped silently."""
+        searches = {k: v for k, v in self.results.items() if k != "patient"}
+        example = next(iter(searches), "tool_name")
+        parts = [_INTRO.format(where=_IN_SANDBOX.format(example=example) if in_sandbox else "")]
+        if "patient" in self.results:
+            parts.append("### patient\n" + _patient_line(self.results["patient"]))
+        parts += [f"### {name}: FAILED ({error})" for name, error in self.errors.items()]
+        share = max(200, (max_chars - sum(map(len, parts))) // max(1, len(searches)))
+        for name, result in searches.items():
+            entries = result.get("entries") or []
+            flag = ", INCOMPLETE: more on the server" if result.get("truncated") else ""
+            lines, used = [f"### {name} ({len(entries)} entries{flag})"], 0
+            for shown, entry in enumerate(entries):
+                line = "- " + _entry_line(entry)
+                if used + len(line) > share:
+                    lines.append(f"- [{len(entries) - shown} more entries not shown here]")
+                    break
+                lines.append(line)
+                used += len(line) + 1
+            parts.append("\n".join(lines))
+        return "\n\n".join(parts)
+
+
+async def fetch_chart(cfg: HarnessConfig, patient_id: str, *, timeout_s: float = 30) -> Chart:
+    """Run every patient search in tools.yaml at once. Failures are recorded, not raised."""
+    t0 = time.monotonic()
+    client = FhirClient(cfg.fhir)
+    jobs: dict[str, Callable[[], Any]] = {"patient": lambda: client.read("Patient", patient_id)}
+    for spec in load_tools_file(cfg.resolved_tools_file()):
+        if spec.kind == "fhir" and spec.method == "GET" and "patient" in spec.params:
+            jobs[spec.name] = lambda spec=spec: client.call(spec, {"patient": patient_id})
+
+    chart = Chart(patient_id)
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="chart")
+    try:
+        async def run(name: str, job: Callable[[], Any]) -> None:
+            try:
+                chart.results[name] = await asyncio.wait_for(loop.run_in_executor(pool, job), timeout_s)
+            except Exception as exc:  # noqa: BLE001
+                chart.errors[name] = _describe(exc)
+
+        await asyncio.gather(*(run(name, job) for name, job in jobs.items()))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    chart.seconds = time.monotonic() - t0
+    logger.info(
+        "chart fetched in %.1fs: %d searches ok, %d failed", chart.seconds, len(chart.results), len(chart.errors)
+    )
+    return chart
+
+
+def _describe(exc: Exception) -> str:
+    # str(exc) from requests embeds the URL, and with it the patient id.
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return f"HTTP {status}" if status else type(exc).__name__
+
+
+def _patient_line(patient: dict[str, Any]) -> str:
+    name = (patient.get("name") or [{}])[0]
+    full = name.get("text") or " ".join([*(name.get("given") or []), name.get("family") or ""]).strip()
+    return f"{full or 'name not recorded'}; sex {patient.get('gender', '?')}; born {patient.get('birthDate', '?')}"
+
+
+def _text(concept: Any) -> Optional[str]:
+    if isinstance(concept, list):
+        return ", ".join(filter(None, map(_text, concept))) or None
+    if not isinstance(concept, dict):
+        return None
+    coding = (concept.get("coding") or [{}])[0]
+    return concept.get("text") or coding.get("display") or coding.get("code") or concept.get("display")
+
+
+def _value(resource: dict[str, Any]) -> Optional[str]:
+    quantity = resource.get("valueQuantity")
+    if quantity:
+        comparator = quantity.get("comparator", "")
+        return f"{comparator}{quantity.get('value')} {quantity.get('unit') or quantity.get('code') or ''}".strip()
+    for key, value in resource.items():
+        if key.startswith("value"):
+            return _text(value) or json.dumps(value, default=str)
+    return None
+
+
+def _entry_line(resource: dict[str, Any]) -> str:
+    """Date, what it is, value and status. Fields it does not know stay in the full result."""
+    dates = ("effectiveDateTime", "onsetDateTime", "authoredOn", "performedDateTime", "date", "recordedDate")
+    period = resource.get("effectivePeriod") or resource.get("performedPeriod") or {}
+    bits = [
+        next((resource[d] for d in dates if resource.get(d)), None) or period.get("start") or "undated",
+        _text(resource.get("code")) or _text(resource.get("medicationCodeableConcept"))
+        or _text(resource.get("medicationReference")) or _text(resource.get("type"))
+        or resource.get("description") or resource.get("resourceType", "unknown"),
+    ]
+    value = _value(resource)
+    if value:
+        bits.append(value)
+    for part in resource.get("component") or []:
+        bits.append(f"{_text(part.get('code'))} {_value(part)}")
+    dose = "; ".join(d["text"] for d in resource.get("dosageInstruction") or [] if d.get("text"))
+    if dose:
+        bits.append(dose)
+    if resource.get("interpretation"):
+        bits.append(f"interpretation {_text(resource['interpretation'])}")
+    for key in ("clinicalStatus", "verificationStatus"):
+        if resource.get(key):
+            bits.append(f"{_text(resource[key])}")
+    if resource.get("status"):
+        bits.append(str(resource["status"]))
+    if resource.get("id"):
+        bits.append(f"id {resource['id']}")
+    return " | ".join(str(b) for b in bits)
