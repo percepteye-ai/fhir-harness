@@ -61,6 +61,13 @@ def _format_exec_result(res: ExecResult, max_chars: int = 6000) -> str:
     return "\n".join(parts) if parts else "(no output)"
 
 
+def _search_code(tool_name: str, args: dict[str, Any]) -> str:
+    return (
+        f"last_result = {tool_name}(**json.loads({json.dumps(json.dumps(args))}))\n"
+        "print(json.dumps({k: v for k, v in last_result.items() if k != 'entry'}, default=str))"
+    )
+
+
 def dispatch(
     tool_name: str,
     args: dict[str, Any],
@@ -72,6 +79,7 @@ def dispatch(
     agent_mode: AgentMode = AgentMode.CODE_EXEC_ONLY,
     max_tool_result_chars: int = 6000,
     tool_call_id: Optional[str] = None,
+    timeout_s: Optional[int] = None,
 ) -> str:
     spec = {s.name: s for s in specs}.get(tool_name)
     description = CODE_EXEC_SCHEMA["description"] if tool_name == "code_exec" else getattr(spec, "description", None)
@@ -86,6 +94,7 @@ def dispatch(
             fhir_cfg=fhir_cfg,
             agent_mode=agent_mode,
             max_tool_result_chars=max_tool_result_chars,
+            timeout_s=timeout_s,
         )
         span.set_result(result)
         return result
@@ -102,8 +111,25 @@ def _run_tool(
     fhir_cfg: FhirConfig,
     agent_mode: AgentMode,
     max_tool_result_chars: int,
+    timeout_s: Optional[int],
 ) -> str:
     is_fhir_or_file = tool_name != "code_exec"
+    if (
+        agent_mode == AgentMode.CODE_EXEC_ONLY
+        and sandbox is not None
+        and spec is not None
+        and spec.kind == "fhir"
+        and spec.method == "GET"
+    ):
+        # The model skipped code_exec. A search is harmless, so run it there instead of
+        # refusing, which would cost a whole model turn.
+        res = sandbox.execute(_search_code(tool_name, args), timeout_s=timeout_s)
+        if res.status != "ok":
+            span.fail(res.exception_type or res.status)
+        return (
+            "[Ran in the sandbox; the full result is in the variable `last_result`. Use code_exec next time.]\n"
+            + _format_exec_result(res, max_chars=max_tool_result_chars)
+        )
     if agent_mode == AgentMode.CODE_EXEC_ONLY and is_fhir_or_file and tool_name != "write_file":
         span.fail("tool_not_allowed")
         args_repr = ", ".join(f"{k}={v!r}" for k, v in list(args.items())[:3])
@@ -124,7 +150,7 @@ def _run_tool(
         if not str(code).strip():
             span.fail("invalid_arguments")
             return json.dumps({"error": "code argument is empty"})
-        res = sandbox.execute(code)
+        res = sandbox.execute(code, timeout_s=timeout_s)
         if res.status != "ok":
             span.fail(res.exception_type or res.status)
         result = _format_exec_result(res, max_chars=max_tool_result_chars)
@@ -137,6 +163,9 @@ def _run_tool(
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
     try:
+        if timeout_s is not None:  # so a search the rollout gave up on does not keep paging
+            limit = min(timeout_s, fhir_cfg.search_timeout_s)
+            fhir_cfg = fhir_cfg.model_copy(update={"search_timeout_s": limit})
         client = FhirClient(fhir_cfg)
         result = client.call(spec, args, job_dir=str(job_dir))
         result_str = json.dumps(result, default=str)
@@ -146,6 +175,8 @@ def _run_tool(
                 result_str[:10_000]
                 + f"\n\n[OUTPUT TRUNCATED — showing first 10000 of {len(result_str)} chars.]"
             )
+        if tool_name == "write_file" and agent_mode == AgentMode.CODE_EXEC_ONLY:
+            result_str += "\n" + WRITE_FILE_DISPATCH_SENTINEL  # same ending as write_file in code_exec
         return result_str
     except Exception as exc:
         span.fail(exc)

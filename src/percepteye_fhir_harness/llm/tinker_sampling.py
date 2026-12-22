@@ -7,9 +7,14 @@ so ``message.tool_calls`` is native OpenAI, not XML-in-content.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -23,6 +28,8 @@ from openai.types.completion_usage import CompletionUsage
 
 from ..config import HarnessConfig
 
+logger = logging.getLogger(__name__)
+
 
 def _require_tinker():
     try:
@@ -34,6 +41,69 @@ def _require_tinker():
             "model.backend=tinker requires the optional extra: pip install -e '.[tinker]'"
         ) from exc
     return tinker, renderers, get_tokenizer
+
+
+@dataclass(frozen=True)
+class _Shared:
+    """What rollouts on the same checkpoint have in common; expensive to create."""
+
+    service: Any  # referenced so the Tinker session outlives the rollout that opened it
+    sampling_client: Any
+    tokenizer: Any
+    renderer: Any
+
+
+_ShareKey = tuple[str, str, str, str]  # sampler_path, api_key, base_model, renderer_name
+_shared: dict[_ShareKey, Future[_Shared]] = {}
+_shared_lock = threading.Lock()
+
+
+def _load_shared(key: _ShareKey) -> _Shared:
+    """Blocking: imports the SDK, opens a session and reads the tokenizer. Run off the event loop."""
+    sampler_path, api_key, base_model, renderer_name = key
+    t0 = time.monotonic()
+    tinker, renderers, get_tokenizer = _require_tinker()
+
+    def load_text() -> tuple[Any, Any]:
+        tokenizer = get_tokenizer(base_model)
+        return tokenizer, renderers.get_renderer(renderer_name, tokenizer, model_name=base_model)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        text = pool.submit(load_text)
+        service = tinker.ServiceClient(api_key=api_key)
+
+        async def connect() -> Any:
+            return await service.create_sampling_client_async(model_path=sampler_path)
+
+        sampling_client = asyncio.run(connect())
+        shared = _Shared(service, sampling_client, *text.result())
+    logger.info("Tinker client and tokenizer ready in %.1fs", time.monotonic() - t0)
+    return shared
+
+
+def _get_shared(key: _ShareKey) -> Future[_Shared]:
+    """The load for this key, started in a background thread if none is cached or in progress."""
+    with _shared_lock:
+        future = _shared.get(key)
+        if future is not None:
+            return future
+        future = _shared[key] = Future()
+
+    def load() -> None:
+        try:
+            future.set_result(_load_shared(key))
+        except BaseException as exc:  # noqa: BLE001
+            _discard_shared(key, future)  # before waking waiters, so a retry loads again
+            future.set_exception(exc)
+
+    threading.Thread(target=load, name="tinker-load", daemon=True).start()
+    return future
+
+
+def _discard_shared(key: _ShareKey, future: Future[_Shared]) -> None:
+    with _shared_lock:
+        if _shared.get(key) is future:
+            del _shared[key]
 
 
 def _normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -124,6 +194,8 @@ class TinkerSamplingChatClient:
         self.base_model = base_model
         self.renderer_name = renderer_name
         self.enable_thinking = enable_thinking
+        self._shared_key: _ShareKey = (sampler_path, api_key, base_model, renderer_name)
+        self._loaded_from: Optional[Future[_Shared]] = None
         self._sampling_client: Any = None
         self._renderer: Any = None
         self._tokenizer: Any = None
@@ -140,18 +212,36 @@ class TinkerSamplingChatClient:
             enable_thinking=cfg.rollout.enable_thinking,
         )
 
+    def warm_up(self) -> None:
+        """Start loading in the background. Returns at once; a failure surfaces in ``create``."""
+        _get_shared(self._shared_key)
+
+    def reconnect(self) -> None:
+        """Drop the shared session, e.g. after a call hung on it; the next call opens a new one."""
+        if self._loaded_from is not None:
+            _discard_shared(self._shared_key, self._loaded_from)
+        self._sampling_client = None
+
     async def _ensure_ready(self) -> None:
         if self._sampling_client is not None:
             return
-        tinker, renderers, get_tokenizer = _require_tinker()
-        service = tinker.ServiceClient(api_key=self.api_key)
-        self._sampling_client = await service.create_sampling_client_async(
-            model_path=self.sampler_path
-        )
-        self._tokenizer = get_tokenizer(self.base_model)
-        self._renderer = renderers.get_renderer(
-            self.renderer_name, self._tokenizer, model_name=self.base_model
-        )
+        future = _get_shared(self._shared_key)
+        # Shielded: cancelling one rollout must not cancel the load others are waiting on.
+        shared = await asyncio.shield(asyncio.wrap_future(future))
+        self._loaded_from = future
+        self._sampling_client = shared.sampling_client
+        self._tokenizer = shared.tokenizer
+        self._renderer = shared.renderer
+
+    async def _sample(self, **kwargs: Any) -> Any:
+        """Sample, reconnecting once on failure: a shared session can go stale while idle."""
+        try:
+            return await self._sampling_client.sample_async(**kwargs)
+        except Exception as exc:
+            logger.warning("Tinker sampling failed (%s); reconnecting", type(exc).__name__)
+            self.reconnect()
+            await self._ensure_ready()
+            return await self._sampling_client.sample_async(**kwargs)
 
     def _encode(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, enable_thinking: bool) -> list[int]:
         kwargs: dict[str, Any] = {}
@@ -193,7 +283,7 @@ class TinkerSamplingChatClient:
             enable_thinking = bool(ctk["enable_thinking"])
 
         token_ids = self._encode(messages, tools, enable_thinking)
-        result = await self._sampling_client.sample_async(
+        result = await self._sample(
             prompt=tinker.types.ModelInput.from_ints(token_ids),
             num_samples=1,
             sampling_params=tinker.types.SamplingParams(

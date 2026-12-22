@@ -39,6 +39,18 @@ ECHO_LIMIT_CHARS = 20_000
 _run_slots = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
 
 
+def _warm_up_model() -> None:
+    """Load the Tinker client before the first request needs it. Never blocks or fails startup."""
+    try:
+        cfg = _base_config()
+        if cfg.model.backend == "tinker":
+            from percepteye_fhir_harness.llm.tinker_sampling import TinkerSamplingChatClient
+
+            TinkerSamplingChatClient.from_config(cfg).warm_up()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("model warm-up skipped: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     telemetry = setup_telemetry()
@@ -47,6 +59,7 @@ async def lifespan(app: FastAPI):
         DEFAULT_CONFIG,
         "on" if telemetry else "off",
     )
+    _warm_up_model()
     yield
     shutdown_telemetry()
 
