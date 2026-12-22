@@ -3,7 +3,10 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-const LINKS = [{ href: "/", label: "Playground" }];
+const LINKS = [
+  { href: "/", label: "Playground" },
+  { href: "/report", label: "Report" },
+];
 
 export default function Navbar() {
   const pathname = usePathname();

@@ -261,6 +261,14 @@ uvicorn services.backend.app:app --host 0.0.0.0 --port 8010
 Check: `curl http://localhost:8010/health`  
 Playground API: `GET /api/prompts`, `POST /api/playground/run` (SSE).
 
+**Report API**, for whole reports in under 60 seconds: `POST /api/report/run` (SSE). Send one request per patient, not one per section:
+
+```bash
+curl -N localhost:8010/api/report/run -H 'Content-Type: application/json' -d '{"patient_id": "<id>"}'
+```
+
+It streams a `section` event (`name`, `status`, `text`, `seconds`, `error`) as each section finishes, then `done`. Section instructions come from the request (`"sections": {"Summary": "..."}`), or from the YAML file at `PE_SECTIONS` (default `examples/sections.yaml`, generic examples to replace with your own). `PE_MAX_CONCURRENT_REPORTS` (default 4) caps reports at once. Beyond that the API answers 503 with `Retry-After` instead of making the caller wait. The **Report** page in the UI uses the same endpoint. Like the Playground, it has no login of its own, so keep it on a private network or behind your own authentication.
+
 Runs execute in parallel, each with its own sandbox kernel and job directory, so one long or large run does not hold up others. `PE_MAX_CONCURRENT_RUNS` (default 4) caps how many run at once; further runs report `queued` until a slot frees up.
 
 Rollouts in one process share a Tinker client and tokenizer per checkpoint, loaded once in a background thread. The backend starts that load at boot. If you call `run_rollout` from your own service, keep the process alive between requests, and call `TinkerSamplingChatClient.from_config(cfg).warm_up()` at boot to spare the first request the wait.
