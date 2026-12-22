@@ -1,0 +1,6 @@
+# Section name: instruction. Used by: pe-harness --config examples/rollout.yaml --sections examples/sections.yaml --patient <id>
+Summary: Summarize the patient's active problems, current medications, allergies and recent visits.
+Risk analysis: List the main clinical risks for this patient, most serious first, with the chart evidence for each.
+Care gaps: List missing or overdue screening, immunizations, follow-up and documentation.
+Medications: Review current medications for interactions, allergy conflicts and missing monitoring.
+Follow-up: List recommended follow-up actions, with who should do each and by when.
