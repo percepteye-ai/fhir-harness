@@ -45,3 +45,22 @@ export interface PromptsResponse {
   system_prompt: string;
   instruction: string;
 }
+
+export interface SectionResult {
+  name: string;
+  status: "complete" | "brief" | "truncated" | "timeout" | "failed" | "no_chart";
+  text: string | null;
+  seconds: number;
+  error: string | null;
+}
+
+export type ReportEvent =
+  | { type: "start"; sections: string[]; total_s: number }
+  | ({ type: "section" } & SectionResult)
+  | { type: "done"; complete: number; total: number; seconds: number }
+  | { type: "error"; message: string };
+
+export interface ReportSectionsResponse {
+  sections: Record<string, string>;
+  total_s: number;
+}

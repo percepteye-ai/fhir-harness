@@ -1,6 +1,7 @@
-"""FastAPI for PerceptEye FHIR Harness — health + live Playground SSE.
+"""FastAPI for PerceptEye FHIR Harness — health, live Playground SSE, and time-limited reports.
 
 Every POST /api/playground/run can override system_prompt and instruction.
+POST /api/report/run writes all sections of a report within sections.total_s.
 """
 
 from __future__ import annotations
@@ -11,17 +12,20 @@ import json
 import logging
 import os
 import tempfile
+import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional
 
-from fastapi import FastAPI
+import yaml
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from percepteye_fhir_harness import load_config, run_rollout
+from percepteye_fhir_harness import load_config, run_rollout, run_sections
 from percepteye_fhir_harness.prompts import default_system_prompt
 from percepteye_fhir_harness.telemetry import setup_telemetry, shutdown_telemetry, telemetry_enabled
 
@@ -37,6 +41,14 @@ MAX_CONCURRENT_RUNS = max(1, int(os.environ.get("PE_MAX_CONCURRENT_RUNS", "4")))
 ECHO_LIMIT_CHARS = 20_000
 
 _run_slots = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
+
+# Default report sections (name: instruction), used when a request does not send its own.
+SECTIONS_FILE = os.environ.get("PE_SECTIONS", str(REPO_ROOT / "examples" / "sections.yaml"))
+# Reports have their own slots, so they never wait behind Playground runs. Beyond this many, a
+# report is refused at once: time spent in a queue would break its time limit.
+MAX_CONCURRENT_REPORTS = max(1, int(os.environ.get("PE_MAX_CONCURRENT_REPORTS", "4")))
+_report_slots = asyncio.Semaphore(MAX_CONCURRENT_REPORTS)
+_BUSY = "too many reports in progress, try again shortly"
 
 
 def _warm_up_model() -> None:
@@ -208,6 +220,57 @@ async def playground_run(req: PlaygroundRequest):
                         os.unlink(tmp_path)
                     except OSError:
                         pass
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+class ReportRequest(BaseModel):
+    patient_id: str = Field(pattern=r"^[A-Za-z0-9.\-]{1,64}$")  # the FHIR id format
+    sections: Optional[Dict[str, str]] = Field(default=None, min_length=1, max_length=12)
+
+
+def _default_sections() -> Dict[str, str]:
+    return yaml.safe_load(Path(SECTIONS_FILE).read_text())
+
+
+@app.get("/api/report/sections")
+async def report_sections() -> Dict[str, Any]:
+    return {"sections": _default_sections(), "total_s": _base_config().sections.total_s}
+
+
+@app.post("/api/report/run")
+async def report_run(req: ReportRequest):
+    """Stream one ``section`` event per section as each finishes, then ``done``."""
+    if _report_slots.locked():
+        raise HTTPException(503, _BUSY, headers={"Retry-After": "15"})
+    cfg = _base_config()
+    sections = req.sections or _default_sections()
+
+    async def event_stream():
+        if _report_slots.locked():  # filled up since the check above
+            yield _sse({"type": "error", "message": _BUSY})
+            return
+        async with _report_slots:
+            started, complete = time.monotonic(), 0
+            yield _sse({"type": "start", "sections": list(sections), "total_s": cfg.sections.total_s})
+            try:
+                # aclosing: a client that disconnects also stops the model calls
+                async with aclosing(run_sections(cfg, req.patient_id, sections)) as results:
+                    async for result in results:
+                        complete += result.status == "complete"
+                        yield _sse({"type": "section", **asdict(result)})
+            except Exception as exc:  # noqa: BLE001
+                # Type only: FHIR error messages contain URLs with patient identifiers.
+                logger.error("report failed: %s", type(exc).__name__)
+                yield _sse({"type": "error", "message": f"report failed ({type(exc).__name__})"})
+                return
+            seconds = time.monotonic() - started
+            logger.info("report done: %d of %d sections complete in %.1fs", complete, len(sections), seconds)
+            yield _sse({"type": "done", "complete": complete, "total": len(sections), "seconds": seconds})
 
     return StreamingResponse(
         event_stream(),
