@@ -10,13 +10,12 @@ import uuid
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from openai import AsyncOpenAI
-
 from .agent.dispatch import WRITE_FILE_DISPATCH_SENTINEL, dispatch
 from .agent.registry import AgentMode, openai_tools
 from .chart import Chart
 from .config import FhirConfig, HarnessConfig
 from .fhir.spec import load_tools_file
+from .llm import make_client, sampling_args
 from .prompts import default_system_prompt
 from .sandbox.executor import SandboxConfig, TaskSandbox
 from .telemetry.genai import AgentTelemetry, record_completion
@@ -146,15 +145,8 @@ async def run_rollout(
     if openai_client is not None:
         client = openai_client
         model_name = cfg.model.model or cfg.model.sampler_path
-    elif cfg.model.backend == "tinker":
-        from .llm.tinker_sampling import TinkerSamplingChatClient
-
-        client = TinkerSamplingChatClient.from_config(cfg)
-        client.warm_up()  # loads while the sandbox starts
-        model_name = cfg.model.sampler_path or cfg.model.base_model
     else:
-        client = AsyncOpenAI(base_url=cfg.model.base_url, api_key=cfg.model.api_key or "EMPTY")
-        model_name = cfg.model.model
+        client, model_name = make_client(cfg)
 
     messages_list: List[Any] = [
         {"role": "system", "content": sys_prompt},
@@ -211,15 +203,6 @@ async def run_rollout(
                 terminating_reason = "wallclock"
                 break
             try:
-                extra: Dict[str, Any] = {}
-                if r.top_k and r.top_k > 0:
-                    extra.setdefault("extra_body", {})["top_k"] = r.top_k
-                if r.min_p > 0:
-                    extra.setdefault("extra_body", {})["min_p"] = r.min_p
-                if not r.enable_thinking:
-                    extra.setdefault("extra_body", {}).setdefault("chat_template_kwargs", {})[
-                        "enable_thinking"
-                    ] = False
                 api_messages = _to_api_messages(messages_list)
                 call_started = time.monotonic()
                 for attempt in range(1, r.llm_attempts + 1):
@@ -232,11 +215,7 @@ async def run_rollout(
                                     messages=api_messages,
                                     tools=tools,
                                     tool_choice="auto",
-                                    temperature=r.temperature,
-                                    top_p=r.top_p,
-                                    presence_penalty=r.presence_penalty,
-                                    max_tokens=r.max_response_tokens,
-                                    **extra,
+                                    **sampling_args(r),
                                 ),
                                 timeout=max(0.0, limit),
                             )

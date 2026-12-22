@@ -70,6 +70,34 @@ YAML keys that are **present** (including `""`) win over env. Omit a key in YAML
 
 The harness sets no size limit on FHIR responses, attachments, sandbox data or files written with `write_file`; 35 MB payloads are covered end to end. What the *model* sees is capped instead: each tool result it reads is cut to `max_tool_result_chars` (sandbox stdout to `stdout_truncate_bytes`), while the full data stays in sandbox variables and on disk. So keep large documents in FHIR or the sandbox workspace and let the agent process them with `code_exec`; pasting a file into the instruction sends it to the LLM, whose context window is far smaller than 30 MB. For heavy processing, raise `code_exec_timeout_s` (60 s per cell) and `wallclock_cap_s` (600 s per run) in `rollout.yaml`.
 
+### Reports in under 60 seconds
+
+`run_rollout` explores the chart one model call at a time, which takes minutes. When you know which sections you want, use `run_sections`: the harness reads the whole chart at once, then writes every section at the same time with one model call each.
+
+```python
+from percepteye_fhir_harness import run_sections, warm_up
+
+await warm_up(cfg)  # once, when your service boots
+
+async for result in run_sections(cfg, patient_id, {"Summary": "...", "Risk analysis": "..."}):
+    show(result.name, result.status, result.text)  # arrives as each section finishes
+```
+
+Everything ends by `sections.total_s` (55 s). `status` is `complete`, `brief` (short version, the full one was late), `truncated`, or, with no text, `timeout`, `failed` or `no_chart`. Show anything other than `complete` differently and offer a retry.
+
+| Setting | Default | |
+|---|---|---|
+| `sections.total_s` | 55 | Hard limit for the request |
+| `sections.chart_s` | 10 | Limit for reading the chart |
+| `sections.backup_after_s` | 28 | When a section still waiting also asks for a short version |
+| `sections.max_tokens`, `backup_max_tokens` | 1800, 500 | Length limits |
+| `sections.chart_chars` | 40000 | Chart text given to the model, newest first |
+| `sections.enable_thinking` | false | Thinking uses up the time limit |
+
+Try it on one patient: `pe-harness --config examples/rollout.yaml --sections examples/sections.yaml --patient <id>`.
+
+The model works differently here than in `run_rollout`: no tools and no thinking. Have clinicians compare the output before patients rely on it. PDF, RTF and image notes are not read, and the prompt says so.
+
 ### Speed and time limits
 
 Every wait has a limit, set in `rollout.yaml`:

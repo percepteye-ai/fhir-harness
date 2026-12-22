@@ -216,6 +216,9 @@ class TinkerSamplingChatClient:
         """Start loading in the background. Returns at once; a failure surfaces in ``create``."""
         _get_shared(self._shared_key)
 
+    async def ready(self) -> None:
+        await self._ensure_ready()
+
     def reconnect(self) -> None:
         """Drop the shared session, e.g. after a call hung on it; the next call opens a new one."""
         if self._loaded_from is not None:

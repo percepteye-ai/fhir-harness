@@ -120,10 +120,23 @@ class RolloutConfig(BaseModel):
     )
 
 
+class SectionsConfig(BaseModel):
+    """Limits for run_sections, in seconds since the request started."""
+
+    total_s: float = 55
+    chart_s: float = 10
+    backup_after_s: float = 28  # then also ask for a short version, in case the full one is late
+    max_tokens: int = 1800
+    backup_max_tokens: int = 500
+    chart_chars: int = 40_000
+    enable_thinking: bool = False  # thinking would spend the time limit before any text appears
+
+
 class HarnessConfig(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
     fhir: FhirConfig = Field(default_factory=FhirConfig)
     rollout: RolloutConfig = Field(default_factory=RolloutConfig)
+    sections: SectionsConfig = Field(default_factory=SectionsConfig)
 
     def resolved_instruction(self) -> str:
         if self.rollout.instruction.strip():

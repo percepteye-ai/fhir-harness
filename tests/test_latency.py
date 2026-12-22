@@ -261,7 +261,7 @@ def test_chart_summary_counts_what_it_leaves_out():
     text = Chart("p", {SEARCH: {"entries": entries}}).summary(max_chars=2000)
     assert len(text) < 2500
     shown = text.count("Asthma")
-    assert f"[{500 - shown} more entries not shown here]" in text
+    assert f"[{500 - shown} older entries not shown here]" in text
 
 
 def test_slow_chart_search_does_not_hold_up_the_rest(tmp_path, fhir):
